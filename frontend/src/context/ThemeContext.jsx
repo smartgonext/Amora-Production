@@ -4,13 +4,9 @@ const ThemeContext = createContext();
 
 export function ThemeProvider({ children }) {
   const [theme, setTheme] = useState(() => {
-    // Check localStorage first, then system preference
-    const stored = localStorage.getItem('theme');
-    if (stored) return stored;
-    
-    if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      return 'dark';
-    }
+    // Always default to crisp Light Mode for easy visibility; remember explicit toggle under v2 key
+    const stored = localStorage.getItem('erp_theme_v2');
+    if (stored === 'dark' || stored === 'light') return stored;
     return 'light';
   });
 
@@ -19,6 +15,7 @@ export function ThemeProvider({ children }) {
     const root = window.document.documentElement;
     root.classList.remove('light', 'dark');
     root.classList.add(theme);
+    localStorage.setItem('erp_theme_v2', theme);
     localStorage.setItem('theme', theme);
   }, [theme]);
 

@@ -18,6 +18,7 @@ import ThemeToggle from '../common/ThemeToggle';
 // filtered by the company's business type (Company-Type driven gating).
 const menuItems = [
   { path: '/dashboard',  label: 'Dashboard',     icon: FiGrid,        module: 'dashboard' },
+  { path: '/manufacturing/quick-bake', label: 'Daily Bake (BOQ)', icon: FiCheckCircle, module: 'dashboard' },
   { path: '/products',   label: 'Products',       icon: FiPackage,     module: 'products' },
   { path: '/customers',  label: 'Customers',      icon: FiUsers,       module: 'customers' },
   { path: '/suppliers',  label: 'Suppliers',      icon: FiTruck,       module: 'suppliers' },

@@ -809,16 +809,10 @@ def sync_restaurant_catalog():
         category_name = (itm.get('category_name') or itm.get('category') or 'General').strip()
         is_kot = bool(itm.get('is_kot_item') or itm.get('isKOTEnabled') or False)
 
-        # STRICT FILTERING RULE:
-        # 1. KOT items are ALWAYS accepted (kitchen snacks, puffs, samosas, momos, rolls)
-        # 2. For non-KOT retail items:
-        #    - MUST NOT be 13-digit commercial EAN-13
-        #    - MUST NOT start with '890' commercial retail prefix
-        #    - MUST be shop's own 5-digit base barcodes (numeric 1-6 digits like 00001, 00010)
-        if not is_kot:
+        # Allow ALL valid non-KOT bakery/store items (skip only corrupt URL names or explicitly excluded items)
+        skip_commercial = bool(payload.get('exclude_commercial_ean13', False))
+        if skip_commercial and not is_kot:
             if len(barcode) == 13 or barcode.startswith('890'):
-                continue
-            if not re.match(r'^\d{1,6}$', barcode):
                 continue
 
         # Guard against barcode in price field (> 999999)
@@ -878,14 +872,11 @@ def sync_restaurant_catalog():
         upserted_count += 1
 
     if replace:
-        # Remove any products from this store that are NOT in the incoming synced list
-        # OR any products that fail the strict barcode rules
+        # Remove only products from this store that are NOT in the incoming synced list or corrupt URL names
         all_store_prods = StoreSyncedProduct.query.filter_by(store_id=store.id).all()
         for p in all_store_prods:
-            bc = (p.barcode or '').strip()
             is_unwanted = (
                 p.restaurant_item_id not in synced_item_ids or
-                (not p.is_kot_item and (len(bc) == 13 or bc.startswith('890') or not re.match(r'^\d{1,6}$', bc))) or
                 p.name.startswith('http:') or p.name.startswith('https:')
             )
             if is_unwanted:
@@ -1079,5 +1070,148 @@ def list_synced_products():
     return jsonify({
         "data": [p.to_dict() for p in products],
         "meta": {"count": len(products)},
+        "errors": None
+    }), 200
+
+
+@store_bp.route('/record-sale', methods=['POST'])
+def store_record_sale():
+    """Deduct ERP finished-product stock automatically whenever items are sold in Restaurant POS."""
+    store = _store_from_request()
+    if not store:
+        return _error("Invalid or missing X-API-Key", 401)
+
+    payload = request.get_json(silent=True) or {}
+    items = payload.get('items') or []
+    reference = str(payload.get('reference') or payload.get('bill_number') or f"POS-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}")
+    if not items or not isinstance(items, list):
+        return _error("Body requires 'items' as a list", 400)
+
+    wh = _default_warehouse(store.tenant_id, store.company_id)
+    deducted = []
+
+    for raw in items:
+        qty = float(raw.get('qty') or raw.get('quantity') or 0)
+        if qty <= 0:
+            continue
+
+        rest_id = str(raw.get('restaurant_item_id') or raw.get('menu_item_id') or '').strip()
+        barcode = str(raw.get('barcode') or raw.get('sku') or '').strip()
+        name = str(raw.get('name') or '').strip()
+
+        prod = None
+        if rest_id:
+            synced = StoreSyncedProduct.query.filter_by(
+                store_id=store.id,
+                restaurant_item_id=rest_id,
+                is_deleted=False
+            ).first()
+            if synced and synced.erp_product_id:
+                prod = db.session.get(Product, synced.erp_product_id)
+
+        if not prod and barcode:
+            bc_row = ProductBarcode.query.join(Product).filter(
+                Product.tenant_id == store.tenant_id,
+                Product.is_deleted == False,
+                ProductBarcode.barcode == barcode
+            ).first()
+            if bc_row:
+                prod = db.session.get(Product, bc_row.product_id)
+            else:
+                prod = Product.query.filter_by(
+                    tenant_id=store.tenant_id,
+                    sku=barcode,
+                    is_deleted=False
+                ).first()
+
+        if not prod and name:
+            prod = Product.query.filter_by(
+                tenant_id=store.tenant_id,
+                name=name,
+                is_deleted=False
+            ).first()
+
+        if not prod:
+            continue
+
+        old_stock = float(prod.current_stock or 0)
+        new_stock = max(0, old_stock - qty)
+        prod.current_stock = int(round(new_stock))
+        db.session.add(prod)
+
+        # Keep StoreSyncedProduct snapshot aligned too
+        synced_rows = StoreSyncedProduct.query.filter_by(
+            store_id=store.id,
+            erp_product_id=prod.id,
+            is_deleted=False
+        ).all()
+        for sr in synced_rows:
+            sr.restaurant_stock = prod.current_stock
+            sr.last_synced_at = datetime.utcnow()
+            db.session.add(sr)
+
+        ledger = StockLedger(
+            tenant_id=store.tenant_id,
+            company_id=store.company_id,
+            warehouse_id=wh.id,
+            product_id=prod.id,
+            batch_id=None,
+            quantity_delta=-int(round(qty)),
+            running_balance=prod.current_stock,
+            type='Sale',
+            reference_type='pos_sale',
+            reference_id=0,
+            notes=f"Auto-deduct from POS Sale ({reference})",
+            transaction_date=datetime.utcnow(),
+        )
+        db.session.add(ledger)
+        deducted.append({
+            "product_id": prod.id,
+            "name": prod.name,
+            "qty_deducted": qty,
+            "old_stock": old_stock,
+            "new_stock": prod.current_stock,
+        })
+
+    store.last_sync_at = datetime.utcnow()
+    db.session.add(store)
+    db.session.commit()
+
+    return jsonify({
+        "data": {
+            "reference": reference,
+            "deducted_count": len(deducted),
+            "items": deducted,
+        },
+        "errors": None
+    }), 200
+
+
+@store_bp.route('/stock-snapshot', methods=['GET'])
+def store_stock_snapshot():
+    """Live stock snapshot of all ERP finished products for fast POS reconciliation."""
+    store = _store_from_request()
+    if not store:
+        return _error("Invalid or missing X-API-Key", 401)
+
+    products = Product.query.filter_by(
+        tenant_id=store.tenant_id,
+        is_deleted=False,
+        is_raw_material=False,
+        is_service=False
+    ).all()
+
+    return jsonify({
+        "data": {
+            "store_code": store.code,
+            "synced_at": datetime.utcnow().isoformat(),
+            "products": [{
+                "product_id": p.id,
+                "name": p.name,
+                "sku": p.sku,
+                "current_stock": int(p.current_stock or 0),
+                "selling_price": float(p.selling_price or 0),
+            } for p in products]
+        },
         "errors": None
     }), 200
